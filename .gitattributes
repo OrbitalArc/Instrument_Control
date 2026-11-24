@@ -1,0 +1,58 @@
+# Automatic text normalization
+* text=auto
+
+# Documentation
+*.md text eol=lf
+*.txt text eol=lf
+
+# Configuration files
+*.json text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.toml text eol=lf
+*.ini text eol=lf
+
+# Source code
+*.py text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.cpp text eol=lf
+*.hpp text eol=lf
+*.sh text eol=lf
+*.ps1 text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# KiCad source files
+*.kicad_pro text eol=lf
+*.kicad_sch text eol=lf
+*.kicad_pcb text eol=lf
+*.kicad_sym text eol=lf
+*.kicad_mod text eol=lf
+*.kicad_dru text eol=lf
+sym-lib-table text eol=lf
+fp-lib-table text eol=lf
+
+# Images
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.bmp binary
+*.tiff binary
+
+# Office documents
+*.pdf binary
+*.docx binary
+*.xlsx binary
+*.pptx binary
+
+# Binary data
+*.zip binary
+*.7z binary
+*.bin binary
+*.elf binary
+*.tdms binary
+*.mat binary
+*.npy binary
+*.npz binary
