@@ -1,0 +1,6 @@
+PyVISA>=1.14,<2
+matplotlib>=3.8,<4
+pyvisa
+pyvisa-py
+pyserial
+nidaqmx>=1.0,<3
