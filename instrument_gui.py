@@ -1,806 +1,774 @@
 
-"""InstrumentScripts desktop UI.
+"""InstrumentScripts Lab Console — combined Keithley + USB-6001 acquisition.
 
-Launch:
-    py instrument_gui.py
+Run: py instrument_gui.py
 
-Uses:
-    keithley6485.driver.Keithley6485
-    keithley6485.dual.DualKeithley
-    usb6001.driver.USB6001Thermocouples
-
-All instrument I/O runs outside the GUI thread.
+Uses existing Keithley6485, DualKeithley, and USB6001Thermocouples
+through instrument_gui_backend.InstrumentSession.
 """
 
 from __future__ import annotations
 
 import queue
 import sys
+import threading
 import time
-
 from collections import deque
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, QThread, Qt, Signal, QTimer
-from PySide6.QtWidgets import (
-    QApplication,
-    QCheckBox,
-    QComboBox,
-    QDoubleSpinBox,
-    QFileDialog,
-    QFormLayout,
-    QFrame,
-    QGridLayout,
-    QGroupBox,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QMainWindow,
-    QMessageBox,
-    QPushButton,
-    QScrollArea,
-    QSpinBox,
-    QStackedWidget,
-    QTabWidget,
-    QTableWidget,
-    QTableWidgetItem,
-    QTextEdit,
-    QVBoxLayout,
-    QWidget,
-    QHeaderView,
-)
-
 import pyqtgraph as pg
-
-from instrument_gui_backend import (
-    InstrumentSession,
-    CsvRecorder,
-    SETTINGS,
+from PySide6.QtCore import QThread, Signal, Slot
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
+    QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
+    QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
+    QScrollArea, QSpinBox, QTabWidget, QTableWidget,
+    QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
 )
 
+from instrument_gui_backend import InstrumentSession, CsvRecorder, SETTINGS
 
-STYLE = """
+
+CORE_SETTINGS = [
+    "Auto range",
+    "Current range (A)",
+    "Integration (NPLC)",
+    "Median filter",
+    "Digital average",
+    "Average count",
+    "Autozero",
+    "Zero check",
+    "Zero correct",
+]
+
+
+THEME = """
 QWidget {
-    background:#111827;
-    color:#e5edf9;
-    font:10pt 'Segoe UI';
+    background: #101827;
+    color: #e2ebf8;
+    font: 10pt 'Segoe UI';
 }
-
 QMainWindow, QTabWidget::pane {
-    background:#101725;
+    background: #101827;
 }
-
 QGroupBox {
-    border:1px solid #344255;
-    border-radius:10px;
-    margin-top:14px;
-    padding:13px 10px 9px;
-    font-weight:600;
+    border: 1px solid #354660;
+    border-radius: 10px;
+    margin-top: 16px;
+    padding: 15px 11px 12px;
+    font-weight: 600;
 }
-
 QGroupBox::title {
-    subcontrol-origin:margin;
-    left:12px;
-    padding:0 5px;
-    color:#8be6d2;
+    subcontrol-origin: margin;
+    left: 12px;
+    padding: 0 5px;
+    color: #80e3ca;
 }
-
-QLineEdit, QSpinBox, QDoubleSpinBox,
-QComboBox, QTextEdit, QTableWidget {
-    border:1px solid #344255;
-    border-radius:6px;
-    background:#1c293a;
-    padding:5px;
-    selection-background-color:#126f66;
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox,
+QTextEdit, QTableWidget {
+    background: #1b293d;
+    color: #eef5ff;
+    border: 1px solid #3c4c63;
+    border-radius: 5px;
+    padding: 5px;
 }
-
-QTableWidget {
-    gridline-color:#344255;
-}
-
 QHeaderView::section {
-    background:#21334a;
-    padding:7px;
-    border:none;
+    background: #24354d;
+    padding: 7px;
+    border: 0;
 }
-
 QPushButton {
-    background:#27394f;
-    padding:9px 14px;
-    border:1px solid #41536b;
-    border-radius:7px;
-    font-weight:600;
+    padding: 9px 13px;
+    background: #263950;
+    border: 1px solid #425872;
+    border-radius: 7px;
+    font-weight: 600;
 }
-
 QPushButton:hover {
-    background:#36506c;
+    background: #36536e;
 }
-
 QPushButton:disabled {
-    color:#718096;
-    background:#192434;
+    background: #1b2939;
+    color: #8090a6;
 }
-
 QPushButton#primary {
-    background:#0d8d79;
-    border-color:#13b89c;
-    color:white;
+    background: #0a8f7a;
+    color: white;
+    border-color: #25bda6;
 }
-
 QPushButton#primary:hover {
-    background:#0ca78d;
+    background: #0aa990;
 }
-
-QPushButton#danger {
-    background:#763a45;
-    border-color:#ae5868;
+QPushButton#stop {
+    background: #703941;
+    border-color: #ad5460;
 }
-
 QTabBar::tab {
-    padding:11px 16px;
-    background:#202f43;
-    border-radius:5px;
-    margin-right:3px;
+    padding: 10px 15px;
+    background: #25354a;
+    border-radius: 5px;
+    margin-right: 3px;
 }
-
 QTabBar::tab:selected {
-    background:#0d7668;
-}
-
-QScrollBar:vertical {
-    width:12px;
-    background:#192333;
-}
-
-QScrollBar::handle:vertical {
-    background:#43566e;
-    border-radius:5px;
+    background: #107a6c;
 }
 """
 
 
-def label(text, size=10, color=None):
-    item = QLabel(text)
-    item.setWordWrap(True)
-
-    style = f"font-size:{size}pt;"
-
-    if color:
-        style += f"color:{color};"
-
-    item.setStyleSheet(style)
-    return item
-
-
-def button(text, handler, primary=False):
-    obj = QPushButton(text)
-
+def btn(text, callback, primary=False):
+    widget = QPushButton(text)
     if primary:
-        obj.setObjectName("primary")
+        widget.setObjectName("primary")
+    widget.clicked.connect(callback)
+    return widget
 
-    obj.clicked.connect(handler)
-    return obj
 
-
-def combo(values, editable=False):
+def pick(values, editable=False):
     widget = QComboBox()
-    widget.addItems([str(v) for v in values])
+    widget.addItems([str(x) for x in values])
     widget.setEditable(editable)
     return widget
 
 
-def form_row(form, text, widget):
-    form.addRow(text, widget)
+def scroll(content):
+    widget = QScrollArea()
+    widget.setWidgetResizable(True)
+    widget.setWidget(content)
     return widget
 
 
-def scroll(widget):
-    area = QScrollArea()
-    area.setWidgetResizable(True)
-    area.setFrameShape(QFrame.Shape.NoFrame)
-    area.setWidget(widget)
-    return area
+class StartGate:
+    """Common software launch point for independent instrument workers."""
+
+    def __init__(self):
+        self.event = threading.Event()
+        self.cancelled = False
+        self.start_at = 0.0
+
+    def release(self):
+        self.start_at = time.monotonic() + 0.25
+        self.event.set()
+
+    def cancel(self):
+        self.cancelled = True
+        self.event.set()
 
 
-class AcquisitionThread(QThread):
-    """Owns all instrument I/O and acquisition state."""
+class DeviceWorker(QThread):
+    """Dedicated hardware worker for a Keithley group or USB-6001."""
 
-    online = Signal(object)
-    offline = Signal()
-    state = Signal(str)
-    snapshot = Signal(object)
-    reading = Signal(object)
-    stopped = Signal()
+    online = Signal(str, object)
+    offline = Signal(str)
+    status = Signal(str, str)
+    armed = Signal(str)
+    started_run = Signal(str)
+    stopped_run = Signal(str)
+    data = Signal(str, object)
+    settings = Signal(object)
     response = Signal(str)
-    failure = Signal(str)
+    error = Signal(str, str)
 
-    def __init__(self, kind, config):
+    def __init__(self, key, mode, config):
         super().__init__()
 
-        self.kind = kind
+        self.key = key
+        self.mode = mode
         self.config = config
-        self.commands = queue.Queue()
 
+        self.commands = queue.Queue()
         self.session = None
         self.recorder = None
-        self.running = False
 
-        self.interval = 1.0
-        self.next_due = 0.0
-        self.max_count = 0
-        self.mode = "fresh"
-        self.shutting_down = False
+        self.active = False
+        self.wait_gate = None
+        self.run_options = None
+        self.deadline = 0.0
+        self.quit_requested = False
 
-    def request(self, op, **kwargs):
-        self.commands.put((op, kwargs))
-
-    def _close_log(self):
-        if self.recorder is not None:
-            self.recorder.close()
-            self.recorder = None
+    def send(self, operation, **kwargs):
+        self.commands.put((operation, kwargs))
 
     def _stop(self):
-        was_running = self.running
-        self.running = False
-        self._close_log()
+        had_run = self.active or self.wait_gate is not None
 
-        if was_running:
-            self.stopped.emit()
-            self.state.emit("Connected • idle")
-
-    def _read_once(self, path=None):
-        sample = self.session.read(mode=self.mode)
+        self.active = False
+        self.wait_gate = None
 
         if self.recorder:
-            self.recorder.write(sample["row"])
-
-        elif path:
-            temp = CsvRecorder(
-                path,
-                self.session.csv_header,
-            )
-
             try:
-                temp.write(sample["row"])
+                self.recorder.close()
             finally:
-                temp.close()
+                self.recorder = None
 
-        self.reading.emit(sample)
+        if had_run:
+            self.stopped_run.emit(self.key)
+            self.status.emit(self.key, "Connected · idle")
 
-        if (
-            self.running
-            and self.max_count
-            and sample["sample"] >= self.max_count
-        ):
+    def _snapshot(self, names):
+        """Read settings from Keithley hardware without modifying them."""
+
+        meters = self.session._meters()
+        readings = []
+
+        for meter in meters:
+            result = {}
+
+            for label, command, _, _ in SETTINGS:
+                if names is not None and label not in names:
+                    continue
+
+                try:
+                    instrument = meter.instrument
+                    old_timeout = instrument.timeout
+
+                    # Avoid very long delays from unsupported queries.
+                    instrument.timeout = min(old_timeout, 1800)
+
+                    try:
+                        result[label] = meter.query(
+                            command + "?"
+                        ).strip()
+                    finally:
+                        instrument.timeout = old_timeout
+
+                except Exception as exc:
+                    result[label] = (
+                        f"Unavailable ({type(exc).__name__})"
+                    )
+
+            readings.append(result)
+
+        self.settings.emit(readings)
+
+    def _execute(self, operation, args):
+        if operation == "disconnect":
+            self._stop()
+            self.quit_requested = True
+
+        elif operation == "stop":
             self._stop()
 
-    def _handle(self, op, data):
-        if op == "disconnect":
-            self._stop()
-            self.shutting_down = True
+        elif operation == "arm":
+            if self.active or self.wait_gate:
+                raise RuntimeError(
+                    "This device is already acquiring or armed"
+                )
 
-        elif op == "stop":
-            self._stop()
+            gate = args["gate"]
+            self.run_options = args
 
-        elif op == "start":
-            if self.running:
-                return
-
-            self.mode = data["mode"]
-            self.session.begin()
-
-            if data["prepare"]:
-                self.session.prepare_trigger()
-
-            if data.get("path"):
+            # All requested CSV files are opened before the
+            # shared start signal is released.
+            if args["csv_path"]:
                 self.recorder = CsvRecorder(
-                    data["path"],
+                    args["csv_path"],
                     self.session.csv_header,
                 )
 
-            self.max_count = int(data["count"])
-            self.interval = float(data["interval"])
-            self.next_due = time.monotonic()
-            self.running = True
-
-            self.state.emit(
-                "Recording" if self.recorder else "Acquiring"
-            )
-
-        elif op == "read":
-            if self.running:
-                return
-
-            self.mode = data["mode"]
-            self.session.begin()
-
-            if data["prepare"]:
+            if args["prepare"] and self.mode != "daq":
                 self.session.prepare_trigger()
 
-            self._read_once(data.get("path"))
+            self.wait_gate = gate
 
-        elif op == "snapshot":
-            self.snapshot.emit(
-                self.session.snapshot()
+            self.status.emit(
+                self.key,
+                "Armed · awaiting Start All",
+            )
+            self.armed.emit(self.key)
+
+        elif operation == "settings":
+            if self.active or self.wait_gate:
+                raise RuntimeError(
+                    "Stop acquisition before reading settings"
+                )
+
+            if self.mode == "daq":
+                raise RuntimeError(
+                    "DAQ configuration is defined in Setup"
+                )
+
+            self.status.emit(
+                self.key,
+                "Reading instrument settings...",
             )
 
-        elif op == "apply":
-            for lbl, value in data["changes"]:
+            self._snapshot(args.get("names"))
+
+            self.status.emit(
+                self.key,
+                "Connected · idle",
+            )
+
+        elif operation == "apply":
+            if self.active or self.wait_gate:
+                raise RuntimeError(
+                    "Stop acquisition before applying settings"
+                )
+
+            for name, value in args["changes"]:
                 message = self.session.apply_setting(
-                    lbl,
+                    name,
                     value,
-                    data["target"],
+                    args["target"],
                 )
                 self.response.emit(message)
 
-            self.snapshot.emit(
-                self.session.snapshot()
+            self._snapshot(CORE_SETTINGS)
+
+        elif operation == "scpi":
+            if self.active or self.wait_gate:
+                raise RuntimeError(
+                    "Stop acquisition before sending SCPI"
+                )
+
+            answers = self.session.scpi(
+                args["target"],
+                args["command"],
+                args["query"],
             )
 
-        elif op == "scpi":
-            outputs = self.session.scpi(
-                data["target"],
-                data["command"],
-                data["query"],
-            )
-
-            for i, answer in enumerate(outputs, 1):
+            for i, reply in enumerate(answers, 1):
                 self.response.emit(
-                    f"Reply {i}: {answer}"
+                    f"Reply {i}: {reply}"
                 )
-
-            if not data["query"]:
-                self.snapshot.emit(
-                    self.session.snapshot()
-                )
-
-        elif op == "prepare":
-            self.session.prepare_trigger()
-            self.response.emit(
-                "Immediate trigger configured"
-            )
 
         else:
             raise ValueError(
-                f"Unknown request: {op}"
+                f"Unknown action: {operation}"
             )
 
     def run(self):
         try:
             self.session = InstrumentSession(
-                self.kind,
+                self.mode,
                 self.config,
             )
 
-            self.state.emit(
-                "Connecting to hardware..."
-            )
+            self.status.emit(self.key, "Connecting...")
 
-            identity = self.session.connect()
-            self.online.emit(identity)
+            identities = self.session.connect()
 
-            self.state.emit(
-                "Connected • reading configuration"
-            )
+            self.online.emit(self.key, identities)
+            self.status.emit(self.key, "Connected · idle")
 
-            if self.kind != "daq":
-                self.snapshot.emit(
-                    self.session.snapshot()
+            # Automatically read essential Keithley settings.
+            if self.mode != "daq":
+                self.send(
+                    "settings",
+                    names=CORE_SETTINGS,
                 )
 
-            self.state.emit("Connected • idle")
-
-            while not self.shutting_down:
-                timeout = 0.12
-
-                if self.running:
-                    timeout = max(
-                        0.0,
-                        min(
-                            0.12,
-                            self.next_due - time.monotonic(),
-                        ),
-                    )
-
+            while not self.quit_requested:
                 try:
-                    op, data = self.commands.get(
-                        timeout=timeout
+                    operation, args = self.commands.get(
+                        timeout=0.02
                     )
+                except queue.Empty:
+                    operation = None
 
+                if operation:
                     try:
-                        self._handle(op, data)
+                        self._execute(operation, args)
 
                     except Exception as exc:
+                        if self.wait_gate:
+                            self.wait_gate.cancel()
+
                         self._stop()
-                        self.failure.emit(
-                            f"{type(exc).__name__}: {exc}"
+
+                        # Arm may fail before wait_gate is assigned.
+                        if operation == "arm":
+                            self.stopped_run.emit(self.key)
+
+                        self.error.emit(
+                            self.key,
+                            f"{type(exc).__name__}: {exc}",
                         )
 
-                except queue.Empty:
-                    pass
+                gate = self.wait_gate
 
-                if (
-                    self.running
-                    and time.monotonic() >= self.next_due
-                ):
+                if gate and gate.event.is_set():
+                    if gate.cancelled:
+                        self._stop()
+
+                    elif time.monotonic() >= gate.start_at:
+                        self.session.begin()
+                        self.deadline = gate.start_at
+
+                        self.wait_gate = None
+                        self.active = True
+
+                        self.started_run.emit(self.key)
+                        self.status.emit(
+                            self.key,
+                            "Acquiring",
+                        )
+
+                if self.active and time.monotonic() >= self.deadline:
                     try:
-                        self._read_once()
-                        self.next_due += self.interval
+                        reading = self.session.read(
+                            mode=self.run_options["read_mode"]
+                        )
 
-                        # Avoid burst-reading to catch up
-                        # after a slow instrument query.
-                        if self.next_due < time.monotonic():
-                            self.next_due = (
-                                time.monotonic()
-                                + self.interval
+                        if self.recorder:
+                            self.recorder.write(
+                                reading["row"]
                             )
+
+                        self.data.emit(self.key, reading)
+
+                        count = self.run_options["count"]
+
+                        if count and reading["sample"] >= count:
+                            self._stop()
+
+                        else:
+                            self.deadline += (
+                                self.run_options["interval"]
+                            )
+
+                            # Don't burst-read to catch up after
+                            # a slow instrument conversion.
+                            if self.deadline < time.monotonic():
+                                self.deadline = (
+                                    time.monotonic()
+                                    + self.run_options["interval"]
+                                )
 
                     except Exception as exc:
                         self._stop()
-                        self.failure.emit(
-                            "Acquisition failed: "
-                            f"{type(exc).__name__}: {exc}"
+                        self.error.emit(
+                            self.key,
+                            f"Acquisition error: {exc}",
                         )
 
         except Exception as exc:
-            self.failure.emit(
-                "Connection failed: "
-                f"{type(exc).__name__}: {exc}"
+            self.error.emit(
+                self.key,
+                f"Connection failed: {exc}",
             )
 
         finally:
-            try:
-                self._stop()
+            self._stop()
 
-                if self.session:
+            if self.session:
+                try:
                     self.session.close()
+                except Exception as exc:
+                    self.error.emit(
+                        self.key,
+                        f"Error disconnecting: {exc}",
+                    )
 
-            finally:
-                self.offline.emit()
+            self.offline.emit(self.key)
 
 
-class MainWindow(QMainWindow):
-
+class LabConsole(QMainWindow):
     def __init__(self):
         super().__init__()
 
+        self.setWindowTitle(
+            "InstrumentScripts | Lab Console"
+        )
+        self.resize(1440, 940)
+
         pg.setConfigOptions(
             antialias=True,
-            background="#132033",
-            foreground="#c2d4e8",
+            background="#172337",
+            foreground="#d7e3f5",
         )
 
-        self.setWindowTitle(
-            "InstrumentScripts · Lab Console"
+        self.workers = {}
+        self.connected = set()
+        self.running = set()
+        self.arming = set()
+        self.participants = set()
+        self.gate = None
+        self._close_pending = False
+
+        self.chart_data = {
+            key: {
+                "x": deque(maxlen=400),
+                "ys": [
+                    deque(maxlen=400),
+                    deque(maxlen=400),
+                ],
+            }
+            for key in ("keithley", "daq")
+        }
+
+        self.last = {}
+
+        self._build()
+        self.setStyleSheet(THEME)
+        self._refresh_ports()
+        self._update_ui()
+
+    def _build(self):
+        root = QWidget()
+        vertical = QVBoxLayout(root)
+
+        heading = QLabel(
+            "INSTRUMENTSCRIPTS   /   LAB CONSOLE"
         )
-        self.resize(1390, 890)
-
-        self.preferences = QSettings(
-            "InstrumentScripts",
-            "LabConsole",
-        )
-
-        self.thread = None
-        self.connected = False
-        self.streaming = False
-        self.mode = "single"
-
-        self.pending_home = False
-        self.closing = False
-
-        self.x = deque(maxlen=300)
-        self.y = [
-            deque(maxlen=300),
-            deque(maxlen=300),
-        ]
-        self.last = None
-
-        self.stack = QStackedWidget()
-        self.setCentralWidget(self.stack)
-
-        self.home = self._make_home()
-        self.workspace = self._make_workspace()
-
-        self.stack.addWidget(self.home)
-        self.stack.addWidget(self.workspace)
-        self.stack.setCurrentIndex(0)
-
-        self.statusBar().showMessage(
-            "Ready • select an instrument"
-        )
-
-        self.setStyleSheet(STYLE)
-
-    def _make_home(self):
-        page = QWidget()
-        outer = QVBoxLayout(page)
-        outer.setContentsMargins(
-            65, 55, 65, 55
+        heading.setStyleSheet(
+            "color:#82e5cd;"
+            "font-size:23px;"
+            "font-weight:700"
         )
 
-        outer.addStretch()
+        vertical.addWidget(heading)
 
-        outer.addWidget(
-            label(
-                "INSTRUMENTSCRIPTS",
-                27,
-                "#8be6d2",
+        vertical.addWidget(
+            QLabel(
+                "Configure every connected instrument, "
+                "then acquire using one shared start control."
             )
         )
-
-        outer.addWidget(
-            label(
-                "Lab acquisition console",
-                17,
-                "#e9f3ff",
-            )
-        )
-
-        outer.addWidget(
-            label(
-                "Choose an instrument to configure, "
-                "measure, plot, and record.",
-                11,
-                "#a0aec0",
-            )
-        )
-
-        outer.addSpacing(30)
-        choices = QHBoxLayout()
-
-        options = [
-            (
-                "Keithley 6485",
-                "One or two picoammeters · "
-                "SCPI · pA / nA",
-                "single",
-            ),
-            (
-                "NI USB-6001",
-                "Two amplified thermocouples · °C",
-                "daq",
-            ),
-        ]
-
-        for name, subtitle, mode in options:
-            card = QGroupBox(name)
-            v = QVBoxLayout(card)
-
-            v.addWidget(label(subtitle, 11))
-            v.addSpacing(15)
-
-            v.addWidget(
-                button(
-                    "Open instrument setup",
-                    lambda _=False, m=mode: self.choose(m),
-                    True,
-                )
-            )
-
-            choices.addWidget(card)
-
-        outer.addLayout(choices)
-
-        outer.addWidget(
-            label(
-                "Existing Python drivers and "
-                "command-line tools remain available.",
-                10,
-                "#9aa9be",
-            )
-        )
-
-        outer.addStretch(2)
-        return page
-
-    def _make_workspace(self):
-        page = QWidget()
-        whole = QVBoxLayout(page)
-        whole.setContentsMargins(
-            16, 12, 16, 12
-        )
-
-        header = QHBoxLayout()
-
-        header.addWidget(
-            button(
-                "← Instruments",
-                self.go_home,
-            )
-        )
-
-        self.heading = label(
-            "",
-            19,
-            "#8be6d2",
-        )
-        header.addWidget(self.heading, 1)
-
-        self.connection_state = label(
-            "Disconnected",
-            10,
-            "#e3a3a3",
-        )
-        header.addWidget(
-            self.connection_state
-        )
-
-        whole.addLayout(header)
 
         self.tabs = QTabWidget()
-        whole.addWidget(self.tabs)
+        vertical.addWidget(self.tabs)
 
-        self.setup_page = self._make_setup()
-        self.settings_page = self._make_keithley_settings()
-        self.daq_page = self._make_daq_settings()
-        self.plot_page = self._make_live()
+        self.setCentralWidget(root)
+
+        self.setup = self._make_setup()
+        self.config = self._make_settings()
+        self.live = self._make_plots()
         self.scpi_page = self._make_scpi()
 
         self.tabs.addTab(
-            scroll(self.setup_page),
+            scroll(self.setup),
             "1 · Setup & logging",
         )
-
         self.tabs.addTab(
-            scroll(self.settings_page),
+            self.config,
             "2 · Keithley configuration",
         )
-
         self.tabs.addTab(
-            scroll(self.daq_page),
-            "2 · DAQ configuration",
-        )
-
-        self.tabs.addTab(
-            self.plot_page,
+            self.live,
             "3 · Live measurements",
         )
-
         self.tabs.addTab(
             self.scpi_page,
-            "Advanced · SCPI",
+            "4 · Advanced SCPI",
         )
 
-        return page
+        self.statusBar().showMessage(
+            "Choose instruments, then connect them"
+        )
 
     def _make_setup(self):
         page = QWidget()
-        l = QVBoxLayout(page)
+        content = QVBoxLayout(page)
+        content.setSpacing(12)
 
-        instruments = QGroupBox(
-            "Instrument connection"
+        top = QHBoxLayout()
+        content.addLayout(top)
+
+        # ---------------- Keithley connection ----------------
+
+        kgroup = QGroupBox(
+            "Keithley 6485 · current"
         )
-        form = QFormLayout(instruments)
-        self.connection_form = form
+        kform = QFormLayout(kgroup)
 
-        self.meter_count = combo(["1", "2"])
-        self.meter_count.currentTextChanged.connect(
-            self._meter_count_changed
-        )
-
-        self.port1 = combo(
-            ["COM3", "COM4"],
-            editable=True,
-        )
-
-        self.port2 = combo(
-            ["COM4", "COM5"],
-            editable=True,
+        self.k_count = pick((0, 1, 2))
+        self.k_count.setCurrentText("2")
+        self.k_count.currentTextChanged.connect(
+            self._update_ui
         )
 
-        self.device = combo(
-            ["Dev1"],
-            editable=True,
+        self.port1 = pick(
+            ("COM3", "COM4", "COM5"),
+            True,
+        )
+        self.port2 = pick(
+            ("COM4", "COM3", "COM5"),
+            True,
         )
 
-        self.baud = combo([
-            "9600", "19200", "38400",
-            "57600", "115200",
-        ])
+        self.baud = pick(
+            (9600, 19200, 38400, 57600, 115200)
+        )
 
         self.timeout = QSpinBox()
         self.timeout.setRange(1000, 120000)
         self.timeout.setValue(10000)
 
         self.backend = QLineEdit("@py")
-        self.parity = combo([
-            "none", "even", "odd",
-        ])
-        self.stop_bits = combo(["1", "2"])
-        self.flow = combo([
-            "none", "rtscts", "xonxoff",
-        ])
-        self.read_term = combo([
-            "LF", "CR", "CRLF",
-        ])
-        self.write_term = combo([
-            "LF", "CR", "CRLF",
-        ])
 
-        form_row(
-            form, "Keithley count", self.meter_count
+        self.parity = pick(("none", "even", "odd"))
+        self.stop_bits = pick(("1", "2"))
+        self.flow = pick(("none", "rtscts", "xonxoff"))
+        self.read_term = pick(("LF", "CR", "CRLF"))
+        self.write_term = pick(("LF", "CR", "CRLF"))
+
+        kform.addRow("Number of meters", self.k_count)
+        kform.addRow("Keithley 1 port", self.port1)
+        kform.addRow("Keithley 2 port", self.port2)
+        kform.addRow("Baud", self.baud)
+        kform.addRow("Timeout (ms)", self.timeout)
+        kform.addRow("VISA backend", self.backend)
+
+        kform.addRow(
+            "Serial parity (single)",
+            self.parity,
         )
-        form_row(
-            form, "Meter 1 port", self.port1
+        kform.addRow(
+            "Stop bits (single)",
+            self.stop_bits,
         )
-        form_row(
-            form, "Meter 2 port", self.port2
+        kform.addRow(
+            "Flow control (single)",
+            self.flow,
         )
-        form_row(
-            form, "DAQ device", self.device
+        kform.addRow(
+            "Read termination (single)",
+            self.read_term,
         )
-        form_row(
-            form, "Baud rate", self.baud
-        )
-        form_row(
-            form, "Timeout (ms)", self.timeout
-        )
-        form_row(
-            form, "VISA backend", self.backend
-        )
-        form_row(
-            form, "Parity", self.parity
-        )
-        form_row(
-            form, "Stop bits", self.stop_bits
-        )
-        form_row(
-            form, "Flow control", self.flow
-        )
-        form_row(
-            form, "Read termination", self.read_term
-        )
-        form_row(
-            form, "Write termination", self.write_term
+        kform.addRow(
+            "Write termination (single)",
+            self.write_term,
         )
 
-        self.detect = button(
-            "Refresh detected devices",
-            self.refresh_devices,
+        self.k_status = QLabel("Disconnected")
+        self.k_status.setStyleSheet(
+            "color:#f0bf83"
         )
-        form.addRow(self.detect)
+        kform.addRow("Status", self.k_status)
 
-        self.dual_note = label(
-            "Dual mode uses your existing "
-            "keithley6485.dual module. "
-            "Its connection options are baud, "
-            "timeout, and backend; other serial "
-            "options apply to single mode.",
-            9,
-            "#a0aec0",
-        )
-        form.addRow(self.dual_note)
-
-        conn_buttons = QHBoxLayout()
-
-        self.connect_btn = button(
-            "Connect & read settings",
-            self.connect_device,
+        self.k_connect = btn(
+            "Connect Keithley",
+            lambda: self._connect("keithley"),
             True,
         )
 
-        self.disconnect_btn = button(
-            "Disconnect",
-            self.disconnect_device,
+        self.k_disconnect = btn(
+            "Disconnect Keithley",
+            lambda: self._disconnect("keithley"),
         )
 
-        conn_buttons.addWidget(self.connect_btn)
-        conn_buttons.addWidget(self.disconnect_btn)
-        form.addRow(conn_buttons)
+        row = QHBoxLayout()
+        row.addWidget(self.k_connect)
+        row.addWidget(self.k_disconnect)
+        kform.addRow(row)
 
-        self.id_label = label(
-            "Not connected",
-            9,
-            "#a8c0ce",
+        top.addWidget(kgroup, 1)
+
+        # ---------------- USB-6001 connection ----------------
+
+        dgroup = QGroupBox(
+            "NI USB-6001 · temperature"
         )
-        form.addRow(self.id_label)
+        dform = QFormLayout(dgroup)
 
-        l.addWidget(instruments)
+        self.d_enabled = QCheckBox(
+            "Include USB-6001"
+        )
+        self.d_enabled.toggled.connect(
+            self._update_ui
+        )
 
-        capture = QGroupBox("Acquisition")
-        f = QFormLayout(capture)
-        self.acquisition_form = f
+        self.d_device = pick(("Dev1",), True)
+
+        self.ai1 = pick(range(8))
+        self.ai2 = pick(range(8))
+        self.ai2.setCurrentText("1")
+
+        self.samples = QSpinBox()
+        self.samples.setRange(1, 10000)
+        self.samples.setValue(10)
+
+        self.vmin = QDoubleSpinBox()
+        self.vmax = QDoubleSpinBox()
+
+        for widget in (self.vmin, self.vmax):
+            widget.setRange(-10, 10)
+            widget.setDecimals(3)
+
+        self.vmin.setValue(-10)
+        self.vmax.setValue(10)
+
+        self.calibration = {}
+
+        dform.addRow(self.d_enabled)
+        dform.addRow("DAQ device", self.d_device)
+        dform.addRow("Thermocouple 1 input", self.ai1)
+        dform.addRow("Thermocouple 2 input", self.ai2)
+        dform.addRow("Samples averaged", self.samples)
+        dform.addRow("Voltage minimum", self.vmin)
+        dform.addRow("Voltage maximum", self.vmax)
+
+        for n in (1, 2):
+            for tag, desc, value, lower, upper, digits in (
+                ("ref", "Reference V", 1.25, -10, 10, 5),
+                ("slope", "Volts per °C", 0.005, 0.000001, 1, 7),
+                ("offset", "Offset °C", 0, -500, 500, 3),
+            ):
+                widget = QDoubleSpinBox()
+                widget.setRange(lower, upper)
+                widget.setDecimals(digits)
+                widget.setValue(value)
+
+                self.calibration[(n, tag)] = widget
+
+                dform.addRow(
+                    f"TC{n} {desc}",
+                    widget,
+                )
+
+        self.d_status = QLabel("Disconnected")
+        self.d_status.setStyleSheet(
+            "color:#f0bf83"
+        )
+        dform.addRow("Status", self.d_status)
+
+        self.d_connect = btn(
+            "Connect USB-6001",
+            lambda: self._connect("daq"),
+            True,
+        )
+
+        self.d_disconnect = btn(
+            "Disconnect DAQ",
+            lambda: self._disconnect("daq"),
+        )
+
+        row = QHBoxLayout()
+        row.addWidget(self.d_connect)
+        row.addWidget(self.d_disconnect)
+        dform.addRow(row)
+
+        top.addWidget(dgroup, 1)
+
+        # ---------------- Instrument discovery ----------------
+
+        discovery = QHBoxLayout()
+
+        discovery.addWidget(
+            btn(
+                "Refresh available COM ports / DAQ devices",
+                self._refresh_ports,
+            )
+        )
+
+        self.connect_all = btn(
+            "Connect Selected",
+            self._connect_all,
+            True,
+        )
+        discovery.addWidget(self.connect_all)
+        discovery.addStretch()
+
+        content.addLayout(discovery)
+
+        # ---------------- Acquisition settings ----------------
+
+        control = QGroupBox(
+            "Unified acquisition settings"
+        )
+        form = QFormLayout(control)
 
         self.interval = QDoubleSpinBox()
         self.interval.setRange(0.05, 3600)
@@ -810,192 +778,193 @@ class MainWindow(QMainWindow):
 
         self.count = QSpinBox()
         self.count.setRange(0, 100000000)
+        self.count.setSpecialValueText("Unlimited")
         self.count.setValue(0)
-        self.count.setSpecialValueText(
-            "Unlimited"
-        )
 
         self.history = QSpinBox()
         self.history.setRange(20, 50000)
-        self.history.setValue(300)
+        self.history.setValue(400)
         self.history.valueChanged.connect(
-            self._resize_history
+            self._change_history
         )
 
-        self.unit = combo(["pA", "nA", "A"])
+        self.unit = pick(("pA", "nA", "A"))
         self.unit.currentTextChanged.connect(
             self._draw
         )
 
-        self.read_mode = combo([
-            "fresh",
-            "latest",
-        ])
+        self.mode = pick(("fresh", "latest"))
 
         self.prepare = QCheckBox(
-            "Configure immediate triggering "
-            "before each run"
+            "Configure Keithley immediate triggering at run start"
         )
         self.prepare.setChecked(True)
 
-        form_row(
-            f,
-            "Sample interval",
-            self.interval,
-        )
-        form_row(
-            f,
-            "Measurement count",
-            self.count,
-        )
-        form_row(
-            f,
-            "Visible plot history",
-            self.history,
-        )
-        form_row(
-            f,
-            "Current display unit",
-            self.unit,
-        )
-        form_row(
-            f,
-            "Keithley read mode",
-            self.read_mode,
-        )
+        form.addRow("Requested interval", self.interval)
+        form.addRow("Measurement count", self.count)
+        form.addRow("Plot history (points)", self.history)
+        form.addRow("Current units", self.unit)
+        form.addRow("Keithley read mode", self.mode)
+        form.addRow(self.prepare)
 
-        f.addRow(self.prepare)
-        l.addWidget(capture)
+        content.addWidget(control)
 
-        output = QGroupBox(
-            "Data recording"
+        # ---------------- CSV configuration ----------------
+
+        csvgroup = QGroupBox(
+            "Data recording (independent files with a shared start)"
         )
-        out = QFormLayout(output)
+        csvform = QFormLayout(csvgroup)
 
-        self.log_enabled = QCheckBox(
-            "Save measurements to CSV"
-        )
-        self.log_enabled.setChecked(True)
+        self.save_k = QCheckBox("Save Keithley CSV")
+        self.save_d = QCheckBox("Save DAQ CSV")
 
-        self.path = QLineEdit()
+        self.save_k.setChecked(True)
+        self.save_d.setChecked(True)
 
-        browse = button(
-            "Browse...",
-            self.browse_csv,
+        suffix = datetime.now().strftime(
+            "%Y%m%d_%H%M%S"
         )
 
-        path_row = QHBoxLayout()
-        path_row.addWidget(self.path, 1)
-        path_row.addWidget(browse)
+        self.k_path = QLineEdit(
+            f"logs/current_{suffix}.csv"
+        )
+        self.d_path = QLineEdit(
+            f"logs/temperature_{suffix}.csv"
+        )
 
-        out.addRow(self.log_enabled)
-        out.addRow("CSV path", path_row)
+        for name, checkbox, field in (
+            ("Keithley CSV", self.save_k, self.k_path),
+            ("DAQ CSV", self.save_d, self.d_path),
+        ):
+            row = QHBoxLayout()
+            row.addWidget(checkbox)
+            row.addWidget(field, 1)
 
-        out.addRow(
-            label(
-                "Files are appended, never overwritten. "
-                "Existing CSV headers must match. "
-                "Choose a new filename for every experiment.",
-                9,
-                "#b7c5d9",
+            row.addWidget(
+                btn(
+                    "Browse",
+                    lambda _=False, f=field: self._browse(f),
+                )
+            )
+
+            csvform.addRow(name, row)
+
+        csvform.addRow(
+            QLabel(
+                "Append mode; existing CSV columns must match. "
+                "Use distinct filenames per run."
             )
         )
+        content.addWidget(csvgroup)
 
-        l.addWidget(output)
+        # ---------------- Shared run controls ----------------
 
-        controls = QHBoxLayout()
+        row = QHBoxLayout()
 
-        self.read_btn = button(
-            "Take one reading",
-            self.read_single,
+        self.once_btn = btn(
+            "Read All Once",
+            lambda: self._start_all(one=True),
         )
 
-        self.start_btn = button(
-            "▶ Start live acquisition",
-            self.start_acquisition,
+        self.start_btn = btn(
+            "▶ Start All",
+            self._start_all,
             True,
         )
 
-        self.stop_btn = button(
-            "■ Stop",
-            self.stop_acquisition,
+        self.stop_btn = btn(
+            "■ Stop All",
+            self._stop_all,
         )
-        self.stop_btn.setObjectName("danger")
+        self.stop_btn.setObjectName("stop")
 
-        controls.addWidget(self.read_btn)
-        controls.addWidget(self.start_btn)
-        controls.addWidget(self.stop_btn)
+        for widget in (
+            self.once_btn,
+            self.start_btn,
+            self.stop_btn,
+        ):
+            row.addWidget(widget)
 
-        l.addLayout(controls)
+        content.addLayout(row)
 
-        self.help_line = label(
-            "Connect, review the instrument configuration, "
-            "then start acquisition.",
-            9,
-            "#9daec2",
+        content.addWidget(
+            QLabel(
+                "Start All arms both acquisition workers first, "
+                "then releases them at a common software start time. "
+                "Not hardware-synchronized."
+            )
         )
 
-        l.addWidget(self.help_line)
-        l.addStretch()
-
+        content.addStretch()
         return page
 
-    def _make_keithley_settings(self):
+    def _make_settings(self):
         page = QWidget()
-        lay = QVBoxLayout(page)
+        layout = QVBoxLayout(page)
 
-        lay.addWidget(
-            label(
-                "Read back actual instrument values. "
-                "Check only the settings you want to change, "
-                "then apply them to Meter 1, Meter 2, or both.",
-                10,
+        layout.addWidget(
+            QLabel(
+                "Connect the Keithley instruments first. "
+                "Readback never changes settings; "
+                "applying checked rows does."
             )
         )
 
         actions = QHBoxLayout()
 
-        self.refresh_settings = button(
-            "Read current settings",
-            lambda: self.send("snapshot"),
+        actions.addWidget(
+            btn(
+                "Read Current Settings",
+                lambda: self._request_settings(False),
+            )
         )
 
-        self.target = combo([
-            "Both",
-            "Meter 1",
-            "Meter 2",
-        ])
+        actions.addWidget(
+            btn(
+                "Read All 22 Settings (slower)",
+                lambda: self._request_settings(True),
+            )
+        )
 
-        self.apply_btn = button(
-            "Apply checked settings",
-            self.apply_settings,
+        actions.addWidget(QLabel("Apply to:"))
+
+        self.target = pick(
+            ("Meter 1", "Meter 2", "Both")
+        )
+        actions.addWidget(self.target)
+
+        self.apply_button = btn(
+            "Apply Checked Settings",
+            self._apply_settings,
             True,
         )
 
-        actions.addWidget(
-            self.refresh_settings
-        )
-        actions.addWidget(
-            label("Apply to:")
-        )
-        actions.addWidget(self.target)
-        actions.addWidget(self.apply_btn)
+        actions.addWidget(self.apply_button)
         actions.addStretch()
+        layout.addLayout(actions)
 
-        lay.addLayout(actions)
+        self.settings_note = QLabel(
+            "Not connected: connect Keithley under "
+            "Setup & logging to read or apply settings."
+        )
+        self.settings_note.setWordWrap(True)
+        layout.addWidget(self.settings_note)
 
         self.setting_table = QTableWidget(
             len(SETTINGS),
             5,
         )
 
-        self.setting_table.setHorizontalHeaderLabels([
-            "Apply",
-            "Setting",
-            "Meter 1",
-            "Meter 2",
-            "New value",
-        ])
+        self.setting_table.setHorizontalHeaderLabels(
+            (
+                "Change?",
+                "Setting",
+                "Meter 1 now",
+                "Meter 2 now",
+                "Requested value",
+            )
+        )
 
         header = self.setting_table.horizontalHeader()
 
@@ -1008,332 +977,135 @@ class MainWindow(QMainWindow):
             QHeaderView.ResizeMode.Stretch,
         )
 
-        self.setting_table.setMinimumHeight(580)
+        self.setting_table.setMinimumHeight(500)
 
-        self.setting_checks = []
-        self.setting_edits = []
+        self.checks = []
+        self.inputs = []
 
-        for row, (
+        for i, (
             name,
-            _,
+            _command,
             kind,
-            options,
+            allowed,
         ) in enumerate(SETTINGS):
 
-            chk = QCheckBox()
-
+            check = QCheckBox()
             self.setting_table.setCellWidget(
-                row,
+                i,
                 0,
-                chk,
+                check,
             )
-            self.setting_checks.append(chk)
+            self.checks.append(check)
 
             self.setting_table.setItem(
-                row,
+                i,
                 1,
                 QTableWidgetItem(name),
             )
 
             for col in (2, 3):
                 self.setting_table.setItem(
-                    row,
+                    i,
                     col,
                     QTableWidgetItem("—"),
                 )
 
             if kind == "choice":
-                value = combo(options)
+                entry = pick(allowed)
             else:
-                value = QLineEdit()
-                value.setPlaceholderText(
-                    "Enter value"
-                )
-
-            self.setting_edits.append(value)
+                entry = QLineEdit()
 
             self.setting_table.setCellWidget(
-                row,
+                i,
                 4,
-                value,
+                entry,
             )
+            self.inputs.append(entry)
 
-        lay.addWidget(self.setting_table)
+        layout.addWidget(self.setting_table)
 
-        quick = QGroupBox("Utilities")
-        v = QHBoxLayout(quick)
-
-        v.addWidget(
-            button(
-                "Prepare immediate trigger",
-                lambda: self.send("prepare"),
-            )
-        )
-
-        v.addWidget(
-            button(
-                "Refresh",
-                lambda: self.send("snapshot"),
-            )
-        )
-
-        lay.addWidget(quick)
-
-        lay.addWidget(
-            label(
-                "Zero check ON disconnects the normal "
-                "measurement path; turn it OFF to measure. "
-                "Advanced settings beyond this table are "
-                "available in the SCPI tab. Avoid changing "
-                "settings during acquisition.",
-                9,
-                "#e4bd84",
+        layout.addWidget(
+            QLabel(
+                "Advanced SCPI remains available for additional "
+                "settings. Set zero-check OFF for normal "
+                "current acquisition."
             )
         )
 
         return page
 
-    def _make_daq_settings(self):
-        page = QWidget()
-        lay = QVBoxLayout(page)
-
-        lay.addWidget(
-            label(
-                "NI USB-6001 • two AD8495 amplified "
-                "thermocouple inputs. Configure channels "
-                "and calibration before connecting.",
-                11,
-            )
-        )
-
-        settings = QGroupBox(
-            "DAQ input and calibration"
-        )
-        form = QFormLayout(settings)
-
-        self.ai1 = combo(range(8))
-        self.ai2 = combo(range(8))
-        self.ai2.setCurrentText("1")
-
-        self.samples = QSpinBox()
-        self.samples.setRange(1, 10000)
-        self.samples.setValue(10)
-
-        self.vmin = QDoubleSpinBox()
-        self.vmin.setRange(-10, 9.9)
-        self.vmin.setValue(-10)
-        self.vmin.setDecimals(3)
-
-        self.vmax = QDoubleSpinBox()
-        self.vmax.setRange(-9.9, 10)
-        self.vmax.setValue(10)
-        self.vmax.setDecimals(3)
-
-        form_row(
-            form, "Thermocouple 1 / AI", self.ai1
-        )
-        form_row(
-            form, "Thermocouple 2 / AI", self.ai2
-        )
-        form_row(
-            form,
-            "Samples averaged / channel",
-            self.samples,
-        )
-        form_row(
-            form, "DAQ minimum voltage", self.vmin
-        )
-        form_row(
-            form, "DAQ maximum voltage", self.vmax
-        )
-
-        self.cal = {}
-
-        for number in (1, 2):
-            parameters = [
-                (
-                    "ref",
-                    "Reference voltage (V)",
-                    1.25,
-                    -10,
-                    10,
-                    5,
-                ),
-                (
-                    "slope",
-                    "Sensitivity (V/°C)",
-                    0.005,
-                    0.000001,
-                    1,
-                    7,
-                ),
-                (
-                    "offset",
-                    "Temperature correction (°C)",
-                    0,
-                    -500,
-                    500,
-                    3,
-                ),
-            ]
-
-            for (
-                field,
-                title,
-                default,
-                low,
-                high,
-                digits,
-            ) in parameters:
-
-                w = QDoubleSpinBox()
-                w.setRange(low, high)
-                w.setDecimals(digits)
-                w.setValue(default)
-
-                self.cal[(number, field)] = w
-
-                form_row(
-                    form,
-                    f"TC{number} • {title}",
-                    w,
-                )
-
-        lay.addWidget(settings)
-
-        lay.addWidget(
-            label(
-                "Temperature = (Vout − Vref) / sensitivity "
-                "+ correction. The 1.25 V reference is "
-                "appropriate only if your breakout actually "
-                "generates it. USB-6001 inputs are RSE and "
-                "not isolated; do not connect them to "
-                "energized surfaces.",
-                10,
-                "#e4bd84",
-            )
-        )
-
-        lay.addWidget(
-            label(
-                "These are software and NI-DAQmx task "
-                "settings, not a stored configuration "
-                "inside the USB-6001. Disconnect/reconnect "
-                "to apply changes.",
-                9,
-                "#a6bacf",
-            )
-        )
-
-        lay.addStretch()
-        return page
-
-    def _make_live(self):
+    def _make_plots(self):
         page = QWidget()
         layout = QVBoxLayout(page)
 
-        bar = QHBoxLayout()
-
-        self.readouts = [
-            label(
-                "Channel 1: —",
-                17,
-                "#8be6d2",
-            ),
-            label(
-                "Channel 2: —",
-                17,
-                "#89b8ff",
-            ),
-        ]
-
-        bar.addWidget(
-            self.readouts[0],
-            1,
+        self.readouts = QLabel("No measurements yet")
+        self.readouts.setStyleSheet(
+            "color:#80e3ca;"
+            "font-size:15px;"
+            "font-weight:600"
         )
-        bar.addWidget(
-            self.readouts[1],
-            1,
-        )
+        layout.addWidget(self.readouts)
 
-        self.delta = label(
-            "Difference: —",
-            11,
-        )
-        bar.addWidget(self.delta)
-
-        layout.addLayout(bar)
-
-        charts = QHBoxLayout()
-
-        self.charts = []
-        self.curves = []
-
-        colors = (
-            "#4edac0",
-            "#83a9ff",
-        )
-
-        for color in colors:
-            p = pg.PlotWidget()
-
-            p.showGrid(
-                x=True,
-                y=True,
-                alpha=0.3,
+        layout.addWidget(
+            QLabel(
+                "Keithley currents (top) and USB-6001 temperatures "
+                "(bottom) update independently after the common start."
             )
+        )
 
-            p.setLabel(
-                "bottom",
-                "Elapsed time",
-                units="s",
-            )
+        grid = QGridLayout()
 
-            p.setLabel(
-                "left",
+        self.curves = {}
+        self.plots = {}
+
+        configurations = (
+            (
+                "keithley",
+                0,
                 "Current",
-                units="pA",
-            )
+                ("Keithley 1", "Keithley 2"),
+                ("#4ce3c7", "#f0bc70"),
+            ),
+            (
+                "daq",
+                1,
+                "Temperature",
+                ("TC1", "TC2"),
+                ("#82b5ff", "#d6a3ff"),
+            ),
+        )
 
-            curve = p.plot(
-                pen=pg.mkPen(
-                    color,
-                    width=2,
+        for key, row, axis_label, names, colors in configurations:
+            for i in (0, 1):
+                plot = pg.PlotWidget()
+
+                plot.setTitle(names[i])
+                plot.setLabel(
+                    "bottom",
+                    "Elapsed time",
+                    units="s",
                 )
-            )
+                plot.setLabel(
+                    "left",
+                    axis_label,
+                    units="pA" if key == "keithley" else "°C",
+                )
 
-            self.charts.append(p)
-            self.curves.append(curve)
+                plot.showGrid(
+                    x=True,
+                    y=True,
+                    alpha=0.25,
+                )
+                plot.setMinimumHeight(215)
 
-            charts.addWidget(p, 1)
+                self.plots[(key, i)] = plot
+                self.curves[(key, i)] = plot.plot(
+                    pen=pg.mkPen(colors[i], width=2)
+                )
 
-        layout.addLayout(
-            charts,
-            1,
-        )
+                grid.addWidget(plot, row, i)
 
-        foot = QHBoxLayout()
-
-        self.sample_counter = label(
-            "Samples: 0",
-            10,
-        )
-
-        self.last_timestamp = label(
-            "Last reading: —",
-            9,
-            "#aebcd0",
-        )
-
-        foot.addWidget(
-            self.sample_counter
-        )
-        foot.addStretch()
-        foot.addWidget(
-            self.last_timestamp
-        )
-
-        layout.addLayout(foot)
+        layout.addLayout(grid, 1)
         return page
 
     def _make_scpi(self):
@@ -1341,1053 +1113,958 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(page)
 
         layout.addWidget(
-            label(
-                "Advanced SCPI terminal • full Keithley "
-                "command access. Commands are sent only "
-                "to the selected meter(s).",
-                11,
+            QLabel(
+                "Keithley SCPI console · available while "
+                "connected and not acquiring."
             )
         )
+
+        controls = QHBoxLayout()
+
+        self.scpi_target = pick(
+            ("Meter 1", "Meter 2", "Both")
+        )
+
+        self.scpi_input = QLineEdit()
+        self.scpi_input.setPlaceholderText(
+            "e.g. :SENS:CURR:NPLC?"
+        )
+
+        controls.addWidget(self.scpi_target)
+        controls.addWidget(self.scpi_input, 1)
+
+        controls.addWidget(
+            btn(
+                "Query",
+                lambda: self._scpi(True),
+            )
+        )
+        controls.addWidget(
+            btn(
+                "Write",
+                lambda: self._scpi(False),
+            )
+        )
+
+        layout.addLayout(controls)
 
         row = QHBoxLayout()
 
-        self.scpi_target = combo([
-            "Meter 1",
-            "Meter 2",
-            "Both",
-        ])
-
-        self.scpi_text = QLineEdit()
-        self.scpi_text.setPlaceholderText(
-            "Example: :SENS:CURR:NPLC?"
+        shortcuts = (
+            ("Identify", "*IDN?", True),
+            ("Error Queue", ":SYST:ERR?", True),
+            ("Zero Check OFF", ":SYST:ZCH OFF", False),
         )
 
-        row.addWidget(self.scpi_target)
-        row.addWidget(
-            self.scpi_text,
-            1,
-        )
-
-        row.addWidget(
-            button(
-                "Query ?",
-                lambda: self.run_scpi(True),
-                True,
-            )
-        )
-
-        row.addWidget(
-            button(
-                "Write",
-                lambda: self.run_scpi(False),
-            )
-        )
-
-        layout.addLayout(row)
-
-        commands = QHBoxLayout()
-
-        shortcuts = [
-            (
-                "Identify",
-                "*IDN?",
-                True,
-            ),
-            (
-                "Errors",
-                ":SYST:ERR?",
-                True,
-            ),
-            (
-                "Clear status",
-                "*CLS",
-                False,
-            ),
-            (
-                "Zero check OFF",
-                ":SYST:ZCH OFF",
-                False,
-            ),
-        ]
-
-        for title, command, query in shortcuts:
-            commands.addWidget(
-                button(
-                    title,
-                    lambda _=False, c=command, q=query:
-                        self.run_scpi(q, c),
+        for name, command, is_query in shortcuts:
+            row.addWidget(
+                btn(
+                    name,
+                    lambda _=False, c=command, q=is_query:
+                        self._scpi(q, c),
                 )
             )
 
-        layout.addLayout(commands)
+        layout.addLayout(row)
 
-        self.scpi_log = QTextEdit()
-        self.scpi_log.setReadOnly(True)
-
-        layout.addWidget(
-            self.scpi_log,
-            1,
-        )
-
-        layout.addWidget(
-            label(
-                "Expert tool: raw SCPI can reset triggers, "
-                "turn on zero check, or alter an experiment. "
-                "Disabled while acquiring. See the Keithley "
-                "6485 programming manual for the full "
-                "command set.",
-                9,
-                "#e4bd84",
-            )
-        )
+        self.console = QTextEdit()
+        self.console.setReadOnly(True)
+        layout.addWidget(self.console, 1)
 
         return page
 
-    def choose(self, kind):
-        self.mode = kind
+    def _refresh_ports(self):
+        try:
+            from serial.tools.list_ports import comports
 
-        if kind != "daq":
-            self.heading.setText(
-                "Keithley 6485 · Picoammeter"
+            ports = [
+                port.device
+                for port in comports()
+            ]
+
+            for box in (self.port1, self.port2):
+                previous = box.currentText()
+
+                box.clear()
+                box.addItems(
+                    ports or ["COM3", "COM4", "COM5"]
+                )
+                box.setCurrentText(previous)
+
+            message = ", ".join(ports) or "none"
+
+            self.statusBar().showMessage(
+                f"Serial ports: {message}"
             )
-        else:
-            self.heading.setText(
-                "NI USB-6001 · Thermocouples"
+
+        except Exception as exc:
+            self.statusBar().showMessage(
+                f"COM discovery: {exc}"
             )
 
-        self.meter_count.setCurrentText("1")
+        try:
+            from usb6001.driver import available_devices
 
-        self.tabs.setTabVisible(
-            1,
-            kind != "daq",
-        )
-        self.tabs.setTabVisible(
-            2,
-            kind == "daq",
-        )
-        self.tabs.setTabVisible(
-            4,
-            kind != "daq",
-        )
+            names = available_devices()
 
-        self._mode_fields()
+            if names:
+                previous = self.d_device.currentText()
 
-        self.path.setText(
-            self._default_path()
-        )
+                self.d_device.clear()
+                self.d_device.addItems(names)
 
-        self.stack.setCurrentWidget(
-            self.workspace
-        )
-        self.tabs.setCurrentIndex(0)
+                if previous in names:
+                    self.d_device.setCurrentText(previous)
 
-        self._update_controls()
-        self.refresh_devices()
+        except Exception:
+            # USB-6001 may not be installed on every workstation.
+            pass
 
-    def _default_path(self):
-        stamp = datetime.now().strftime(
-            "%Y%m%d_%H%M%S"
-        )
+    def _selected(self):
+        selected = []
 
-        if self.mode == "daq":
-            name = "temperature"
-        elif self.meter_count.currentText() == "2":
-            name = "dual_current"
-        else:
-            name = "current"
+        if int(self.k_count.currentText()) > 0:
+            selected.append("keithley")
 
-        return str(
-            Path("logs")
-            / f"{name}_{stamp}.csv"
-        )
+        if self.d_enabled.isChecked():
+            selected.append("daq")
 
-    def _meter_count_changed(self):
-        if self.mode != "daq":
-            self.mode = (
+        return selected
+
+    def _config(self, key):
+        if key == "keithley":
+            port1 = self.port1.currentText().strip()
+            port2 = self.port2.currentText().strip()
+
+            if not port1:
+                raise ValueError(
+                    "Select the Keithley 1 COM port"
+                )
+
+            if int(self.k_count.currentText()) == 2:
+                if not port2 or port1.upper() == port2.upper():
+                    raise ValueError(
+                        "Choose two different Keithley COM ports"
+                    )
+
+            mode = (
                 "dual"
-                if self.meter_count.currentText() == "2"
+                if self.k_count.currentText() == "2"
                 else "single"
             )
 
-            self.path.setText(
-                self._default_path()
+            config = {
+                "port1": port1,
+                "port2": port2,
+                "baud": int(self.baud.currentText()),
+                "timeout": self.timeout.value(),
+                "backend": self.backend.text().strip() or "@py",
+                "parity": self.parity.currentText(),
+                "stop_bits": int(self.stop_bits.currentText()),
+                "flow": self.flow.currentText(),
+                "read_term": self.read_term.currentText(),
+                "write_term": self.write_term.currentText(),
+            }
+
+            return mode, config
+
+        if self.ai1.currentText() == self.ai2.currentText():
+            raise ValueError(
+                "Select different AI channels for TC1 and TC2"
             )
 
-            self._mode_fields()
-            self._update_controls()
+        if self.vmin.value() >= self.vmax.value():
+            raise ValueError(
+                "DAQ minimum voltage must be below maximum voltage"
+            )
 
-    def _mode_fields(self):
-        keithley = self.mode != "daq"
-        dual = self.mode == "dual"
+        config = {
+            "device": self.d_device.currentText().strip(),
+            "ai1": int(self.ai1.currentText()),
+            "ai2": int(self.ai2.currentText()),
+            "samples": self.samples.value(),
+            "vmin": self.vmin.value(),
+            "vmax": self.vmax.value(),
+        }
 
-        for w in (
-            self.meter_count,
+        for n in (1, 2):
+            for tag in ("ref", "slope", "offset"):
+                config[f"{tag}{n}"] = (
+                    self.calibration[(n, tag)].value()
+                )
+
+        return "daq", config
+
+    def _connect_all(self):
+        selected = self._selected()
+
+        if not selected:
+            QMessageBox.information(
+                self,
+                "Instrument selection",
+                "Choose at least one instrument.",
+            )
+            return
+
+        for key in selected:
+            self._connect(key)
+
+    def _connect(self, key):
+        if key in self.workers:
+            self.statusBar().showMessage(
+                f"{key} is already connected or connecting"
+            )
+            return
+
+        try:
+            if key not in self._selected():
+                raise ValueError(
+                    f"Enable {key} in the setup first"
+                )
+
+            mode, config = self._config(key)
+
+            worker = DeviceWorker(
+                key,
+                mode,
+                config,
+            )
+
+            worker.online.connect(self._on_online)
+            worker.offline.connect(self._on_offline)
+            worker.status.connect(self._on_status)
+            worker.armed.connect(self._on_armed)
+            worker.started_run.connect(self._on_started)
+            worker.stopped_run.connect(self._on_stopped)
+            worker.data.connect(self._on_data)
+            worker.settings.connect(self._on_settings)
+            worker.response.connect(self._on_response)
+            worker.error.connect(self._on_error)
+            worker.finished.connect(self._on_thread_finished)
+
+            self.workers[key] = worker
+            worker.start()
+
+            self._update_ui()
+
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "Connection error",
+                str(exc),
+            )
+
+    def _disconnect(self, key):
+        worker = self.workers.get(key)
+
+        if worker:
+            if self.gate:
+                self._stop_all()
+
+            worker.send("disconnect")
+
+            self.statusBar().showMessage(
+                f"Disconnecting {key}..."
+            )
+
+    def _browse(self, field):
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Choose CSV file",
+            field.text(),
+            "CSV files (*.csv)",
+        )
+
+        if path:
+            field.setText(path)
+
+    def _start_all(self, checked=False, one=False):
+        selected = self._selected()
+
+        if not selected:
+            QMessageBox.information(
+                self,
+                "Nothing selected",
+                "Choose at least one instrument.",
+            )
+            return
+
+        missing = [
+            key
+            for key in selected
+            if key not in self.connected
+        ]
+
+        if missing:
+            QMessageBox.warning(
+                self,
+                "Connect first",
+                "Connect all selected instruments before starting: "
+                + ", ".join(missing),
+            )
+            return
+
+        if self.gate or self.running or self.participants:
+            QMessageBox.warning(
+                self,
+                "Busy",
+                "Stop the existing acquisition first.",
+            )
+            return
+
+        paths = {}
+
+        try:
+            for key in selected:
+                enabled = (
+                    self.save_k.isChecked()
+                    if key == "keithley"
+                    else self.save_d.isChecked()
+                )
+
+                field = (
+                    self.k_path
+                    if key == "keithley"
+                    else self.d_path
+                )
+
+                path = (
+                    field.text().strip()
+                    if enabled
+                    else None
+                )
+
+                if enabled and not path:
+                    raise ValueError(
+                        f"Choose a CSV path for {key} "
+                        "or disable its logging"
+                    )
+
+                paths[key] = path
+
+            nonempty = [
+                str(Path(path).resolve()).casefold()
+                for path in paths.values()
+                if path
+            ]
+
+            if len(nonempty) != len(set(nonempty)):
+                raise ValueError(
+                    "Keithley and DAQ must use different CSV files"
+                )
+
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "CSV setup",
+                str(exc),
+            )
+            return
+
+        for key in selected:
+            self._clear_charts(key)
+
+        self.gate = StartGate()
+        self.arming = set(selected)
+        self.participants = set(selected)
+
+        for key in selected:
+            self.workers[key].send(
+                "arm",
+                gate=self.gate,
+                interval=self.interval.value(),
+                count=1 if one else self.count.value(),
+                read_mode=self.mode.currentText(),
+                prepare=self.prepare.isChecked(),
+                csv_path=paths[key],
+            )
+
+        self.statusBar().showMessage(
+            "Preparing all selected instruments "
+            "for simultaneous start..."
+        )
+        self._update_ui()
+
+    def _stop_all(self):
+        if self.gate:
+            self.gate.cancel()
+            self.gate = None
+
+        self.arming.clear()
+
+        for worker in self.workers.values():
+            worker.send("stop")
+
+        self.statusBar().showMessage(
+            "Stopping instruments "
+            "(in-progress reads must finish)..."
+        )
+        self._update_ui()
+
+    def _require_keithley(self):
+        if "keithley" not in self.connected:
+            QMessageBox.information(
+                self,
+                "Connect Keithley first",
+                "In Setup & logging, choose 1 or 2 Keithleys "
+                "and click Connect Keithley. Current-settings "
+                "readback and Apply are available after connection.",
+            )
+
+            self.tabs.setCurrentIndex(0)
+            return None
+
+        if "keithley" in self.running or self.gate:
+            QMessageBox.warning(
+                self,
+                "Acquisition active",
+                "Stop acquisition before changing "
+                "instrument settings.",
+            )
+            return None
+
+        return self.workers["keithley"]
+
+    def _request_settings(self, all_settings):
+        worker = self._require_keithley()
+
+        if worker:
+            worker.send(
+                "settings",
+                names=None if all_settings else CORE_SETTINGS,
+            )
+
+            self.settings_note.setText(
+                "Reading current values from the instrument..."
+            )
+
+    def _apply_settings(self):
+        worker = self._require_keithley()
+
+        if not worker:
+            return
+
+        changes = []
+
+        for i, (name, _, _, _) in enumerate(SETTINGS):
+            if self.checks[i].isChecked():
+                widget = self.inputs[i]
+
+                value = (
+                    widget.currentText()
+                    if isinstance(widget, QComboBox)
+                    else widget.text().strip()
+                )
+
+                changes.append((name, value))
+
+        if not changes:
+            QMessageBox.information(
+                self,
+                "Nothing to apply",
+                "Tick the Change? checkbox beside "
+                "at least one setting.",
+            )
+            return
+
+        self.console.append(
+            f"Applying {len(changes)} setting(s)..."
+        )
+
+        worker.send(
+            "apply",
+            changes=changes,
+            target=self.target.currentText(),
+        )
+
+        self.settings_note.setText(
+            "Sending checked settings; "
+            "instrument readback follows."
+        )
+
+    def _scpi(self, query, command=None):
+        worker = self._require_keithley()
+
+        if not worker:
+            return
+
+        text = (
+            command
+            if command is not None
+            else self.scpi_input.text()
+        ).strip()
+
+        if not text:
+            return
+
+        if query and not text.endswith("?"):
+            text += "?"
+
+        if not query:
+            confirm = QMessageBox.question(
+                self,
+                "Send SCPI",
+                f"Write to {self.scpi_target.currentText()}:\n"
+                f"{text}\n\nContinue?",
+            )
+
+            if confirm != QMessageBox.StandardButton.Yes:
+                return
+
+        self.console.append("> " + text)
+
+        worker.send(
+            "scpi",
+            target=self.scpi_target.currentText(),
+            command=text,
+            query=query,
+        )
+
+    @Slot(str, object)
+    def _on_online(self, key, identities):
+        self.connected.add(key)
+
+        self._set_status(
+            key,
+            "Connected: "
+            + " | ".join(str(x) for x in identities),
+        )
+        self._update_ui()
+
+    @Slot(str)
+    def _on_offline(self, key):
+        self.connected.discard(key)
+        self.running.discard(key)
+        self.arming.discard(key)
+        self.participants.discard(key)
+
+        if not self.participants:
+            self.gate = None
+
+        self._set_status(key, "Disconnected")
+        self._update_ui()
+
+    @Slot(str, str)
+    def _on_status(self, key, message):
+        self._set_status(key, message)
+        self.statusBar().showMessage(
+            f"{key}: {message}"
+        )
+
+    def _set_status(self, key, message):
+        widget = (
+            self.k_status
+            if key == "keithley"
+            else self.d_status
+        )
+
+        widget.setText(message)
+
+    @Slot(str)
+    def _on_armed(self, key):
+        if key not in self.arming or not self.gate:
+            return
+
+        self.arming.remove(key)
+
+        if not self.arming:
+            self.gate.release()
+
+            self.statusBar().showMessage(
+                "Start All released — "
+                "workers launching acquisition"
+            )
+
+    @Slot(str)
+    def _on_started(self, key):
+        self.running.add(key)
+        self._update_ui()
+
+    @Slot(str)
+    def _on_stopped(self, key):
+        self.running.discard(key)
+        self.arming.discard(key)
+        self.participants.discard(key)
+
+        if not self.participants:
+            self.gate = None
+
+        self._update_ui()
+
+    @Slot(str, object)
+    def _on_data(self, key, result):
+        data = self.chart_data[key]
+        data["x"].append(result["elapsed"])
+
+        for i, value in enumerate(result["values"]):
+            data["ys"][i].append(value)
+
+        self.last[key] = result
+        self._draw()
+
+    @Slot(object)
+    def _on_settings(self, settings):
+        for i, (
+            name,
+            _path,
+            kind,
+            choices,
+        ) in enumerate(SETTINGS):
+
+            for meter_index, column in (
+                (0, 2),
+                (1, 3),
+            ):
+                if meter_index < len(settings):
+                    value = settings[meter_index].get(
+                        name,
+                        "Not read",
+                    )
+                else:
+                    value = "—"
+
+                self.setting_table.item(
+                    i,
+                    column,
+                ).setText(str(value))
+
+            if not self.checks[i].isChecked() and settings:
+                existing = str(
+                    settings[0].get(name, "")
+                )
+
+                widget = self.inputs[i]
+
+                if kind == "choice":
+                    normalized = {
+                        "1": "ON",
+                        "0": "OFF",
+                    }.get(
+                        existing.strip().upper(),
+                        existing.strip().upper(),
+                    )
+
+                    if normalized in choices:
+                        widget.setCurrentText(normalized)
+
+                elif (
+                    existing
+                    and not existing.startswith("Unavailable")
+                    and existing != "Not read"
+                ):
+                    widget.setText(existing)
+
+        self.settings_note.setText(
+            "Current values retrieved. Tick only the settings "
+            "to change; then press Apply Checked Settings."
+        )
+        self._update_ui()
+
+    @Slot(str)
+    def _on_response(self, text):
+        self.console.append(text)
+        self.statusBar().showMessage(text)
+
+    @Slot(str, str)
+    def _on_error(self, key, message):
+        if self.gate:
+            self.gate.cancel()
+            self.gate = None
+            self.arming.clear()
+
+            for worker in self.workers.values():
+                worker.send("stop")
+
+        self.statusBar().showMessage(
+            f"{key}: {message}"
+        )
+
+        QMessageBox.warning(
+            self,
+            f"{key} error",
+            message,
+        )
+        self._update_ui()
+
+    @Slot()
+    def _on_thread_finished(self):
+        thread = self.sender()
+
+        for key, worker in list(self.workers.items()):
+            if worker is thread:
+                self.workers.pop(key, None)
+                break
+
+        self._update_ui()
+
+    def _clear_charts(self, key):
+        data = self.chart_data[key]
+        data["x"].clear()
+
+        for values in data["ys"]:
+            values.clear()
+
+        self.last.pop(key, None)
+        self._draw()
+
+    def _change_history(self, history):
+        for data in self.chart_data.values():
+            data["x"] = deque(
+                data["x"],
+                maxlen=history,
+            )
+
+            data["ys"] = [
+                deque(y, maxlen=history)
+                for y in data["ys"]
+            ]
+
+        self._draw()
+
+    def _draw(self, *_):
+        current_factor = {
+            "pA": 1e12,
+            "nA": 1e9,
+            "A": 1,
+        }[self.unit.currentText()]
+
+        output = []
+
+        for key in ("keithley", "daq"):
+            data = self.chart_data[key]
+
+            factor = (
+                current_factor
+                if key == "keithley"
+                else 1
+            )
+
+            for i in (0, 1):
+                plot = self.plots[(key, i)]
+
+                if key == "keithley":
+                    axis_name = "Current"
+                    axis_unit = self.unit.currentText()
+                else:
+                    axis_name = "Temperature"
+                    axis_unit = "°C"
+
+                plot.setLabel(
+                    "left",
+                    axis_name,
+                    units=axis_unit,
+                )
+
+                self.curves[(key, i)].setData(
+                    list(data["x"]),
+                    [
+                        value * factor
+                        for value in data["ys"][i]
+                    ],
+                )
+
+            result = self.last.get(key)
+
+            if result:
+                values = result["values"]
+
+                unit = (
+                    self.unit.currentText()
+                    if key == "keithley"
+                    else "°C"
+                )
+
+                title = (
+                    "Keithley"
+                    if key == "keithley"
+                    else "Temperature"
+                )
+
+                shown = [
+                    f"{value * factor:+.5g} {unit}"
+                    for value in values
+                ]
+
+                output.append(
+                    f"{title}: "
+                    + "  |  ".join(shown)
+                )
+
+                if len(values) == 2:
+                    difference = (
+                        values[0] - values[1]
+                    ) * factor
+
+                    output.append(
+                        f"Δ = {difference:+.5g} {unit}"
+                    )
+
+        self.readouts.setText(
+            "     ·     ".join(output)
+            or "No measurements yet"
+        )
+
+    def _update_ui(self, *_):
+        count = int(self.k_count.currentText())
+
+        k_connected = "keithley" in self.connected
+        d_connected = "daq" in self.connected
+
+        busy = bool(
+            self.gate
+            or self.running
+            or self.arming
+            or self.participants
+        )
+
+        self.port2.setEnabled(
+            count == 2
+            and "keithley" not in self.workers
+            and not busy
+        )
+
+        for widget in (
+            self.k_count,
             self.port1,
             self.baud,
             self.timeout,
             self.backend,
         ):
-            w.setVisible(keithley)
+            widget.setEnabled(
+                "keithley" not in self.workers
+                and not busy
+            )
 
-        self.port2.setVisible(dual)
-        self.device.setVisible(not keithley)
-
-        for w in (
+        for widget in (
             self.parity,
             self.stop_bits,
             self.flow,
             self.read_term,
             self.write_term,
         ):
-            w.setVisible(
-                keithley and not dual
+            widget.setEnabled(
+                count == 1
+                and "keithley" not in self.workers
+                and not busy
             )
 
-        self.dual_note.setVisible(dual)
-
-        # Hide form labels along with their fields.
-        visibility = [
-            (self.meter_count, keithley),
-            (self.port1, keithley),
-            (self.port2, dual),
-            (self.device, not keithley),
-            (self.baud, keithley),
-            (self.timeout, keithley),
-            (self.backend, keithley),
-            (self.parity, keithley and not dual),
-            (self.stop_bits, keithley and not dual),
-            (self.flow, keithley and not dual),
-            (self.read_term, keithley and not dual),
-            (self.write_term, keithley and not dual),
-            (self.unit, keithley),
-            (self.read_mode, keithley),
-        ]
-
-        for widget, visible in visibility:
-            if widget in (
-                self.unit,
-                self.read_mode,
-            ):
-                form = self.acquisition_form
-            else:
-                form = self.connection_form
-
-            field_label = form.labelForField(
-                widget
-            )
-
-            if field_label is not None:
-                field_label.setVisible(visible)
-
-        for w in (
-            self.unit,
-            self.read_mode,
-            self.prepare,
-        ):
-            w.setVisible(keithley)
-
-        self.charts[1].setVisible(
-            self.mode != "single"
-        )
-
-        self.readouts[1].setVisible(
-            self.mode != "single"
-        )
-
-        self.target.setCurrentText(
-            "Both" if dual else "Meter 1"
-        )
-        self.target.setEnabled(dual)
-
-        self.scpi_target.setCurrentText(
-            "Both" if dual else "Meter 1"
-        )
-        self.scpi_target.setEnabled(dual)
-
-        self._refresh_chart_titles()
-
-    def _refresh_chart_titles(self):
-        if self.mode == "daq":
-            names = ("TC1", "TC2")
-        else:
-            names = (
-                "Keithley 1",
-                "Keithley 2",
-            )
-
-        for i, chart in enumerate(self.charts):
-            chart.setTitle(names[i])
-
-    def refresh_devices(self):
-        if self.mode == "daq":
-            try:
-                from usb6001.driver import available_devices
-
-                names = available_devices()
-
-                if names:
-                    old = self.device.currentText()
-                    self.device.clear()
-                    self.device.addItems(names)
-
-                    if old in names:
-                        self.device.setCurrentText(old)
-
-                self.statusBar().showMessage(
-                    "Detected DAQ: "
-                    + (
-                        ", ".join(names)
-                        if names
-                        else "none"
-                    )
-                )
-
-            except Exception as exc:
-                self.statusBar().showMessage(
-                    f"DAQ discovery failed: {exc}"
-                )
-
-        else:
-            try:
-                from serial.tools import list_ports
-
-                ports = [
-                    p.device
-                    for p in list_ports.comports()
-                ]
-
-                for widget in (
-                    self.port1,
-                    self.port2,
-                ):
-                    current = widget.currentText()
-
-                    widget.clear()
-                    widget.addItems(
-                        ports
-                        or ["COM3", "COM4", "COM5"]
-                    )
-                    widget.setCurrentText(current)
-
-                self.statusBar().showMessage(
-                    "Serial ports: "
-                    + (
-                        ", ".join(ports)
-                        or "none detected"
-                    )
-                )
-
-            except Exception as exc:
-                self.statusBar().showMessage(
-                    f"Serial scan failed: {exc}"
-                )
-
-    def _config(self):
-        if self.mode == "daq":
-            if (
-                self.ai1.currentText()
-                == self.ai2.currentText()
-            ):
-                raise ValueError(
-                    "Select two different AI channels"
-                )
-
-            if (
-                self.vmin.value()
-                >= self.vmax.value()
-            ):
-                raise ValueError(
-                    "DAQ minimum voltage must be "
-                    "less than maximum"
-                )
-
-            c = {
-                "device": self.device.currentText().strip(),
-                "ai1": int(self.ai1.currentText()),
-                "ai2": int(self.ai2.currentText()),
-                "samples": self.samples.value(),
-                "vmin": self.vmin.value(),
-                "vmax": self.vmax.value(),
-            }
-
-            for n in (1, 2):
-                for key in (
-                    "ref",
-                    "slope",
-                    "offset",
-                ):
-                    c[f"{key}{n}"] = (
-                        self.cal[(n, key)].value()
-                    )
-
-            return c
-
-        port1 = (
-            self.port1.currentText()
-            .strip()
-            .upper()
-        )
-
-        port2 = (
-            self.port2.currentText()
-            .strip()
-            .upper()
-        )
-
-        if (
-            self.mode == "dual"
-            and port1 == port2
-        ):
-            raise ValueError(
-                "The two Keithleys must use "
-                "different COM ports"
-            )
-
-        return {
-            "port1": port1,
-            "port2": port2,
-            "baud": int(self.baud.currentText()),
-            "timeout": self.timeout.value(),
-            "backend": (
-                self.backend.text().strip()
-                or "@py"
-            ),
-            "parity": self.parity.currentText(),
-            "stop_bits": int(
-                self.stop_bits.currentText()
-            ),
-            "flow": self.flow.currentText(),
-            "read_term": self.read_term.currentText(),
-            "write_term": self.write_term.currentText(),
-        }
-
-    def connect_device(self):
-        if self.thread:
-            return
-
-        try:
-            cfg = self._config()
-
-            self.thread = AcquisitionThread(
-                self.mode,
-                cfg,
-            )
-
-            self.thread.online.connect(
-                self._online
-            )
-            self.thread.offline.connect(
-                self._offline
-            )
-            self.thread.state.connect(
-                self._status
-            )
-            self.thread.snapshot.connect(
-                self._snapshot
-            )
-            self.thread.reading.connect(
-                self._reading
-            )
-            self.thread.stopped.connect(
-                self._stopped
-            )
-            self.thread.failure.connect(
-                self._failure
-            )
-            self.thread.response.connect(
-                self._response
-            )
-            self.thread.finished.connect(
-                self._finished
-            )
-
-            self.thread.start()
-
-            self.connection_state.setText(
-                "Connecting…"
-            )
-
-            self._update_controls()
-
-        except Exception as exc:
-            self.thread = None
-
-            QMessageBox.warning(
-                self,
-                "Connection",
-                str(exc),
-            )
-
-    def _online(self, identity):
-        self.connected = True
-
-        self.id_label.setText(
-            "\n".join(identity)
-        )
-
-        self.connection_state.setText(
-            "● Connected"
-        )
-        self.connection_state.setStyleSheet(
-            "color:#8be6d2;"
-        )
-
-        self._update_controls()
-
-    def _offline(self):
-        self.connected = False
-        self.streaming = False
-
-        self.connection_state.setText(
-            "Disconnected"
-        )
-        self.connection_state.setStyleSheet(
-            "color:#e3a3a3;"
-        )
-
-        self._update_controls()
-
-    def _finished(self):
-        self.thread = None
-        self._update_controls()
-
-        if self.pending_home:
-            self.pending_home = False
-            self.stack.setCurrentWidget(
-                self.home
-            )
-
-        if self.closing:
-            QTimer.singleShot(
-                0,
-                self.close,
-            )
-
-    def _status(self, text):
-        self.statusBar().showMessage(text)
-
-        if text in (
-            "Recording",
-            "Acquiring",
-        ):
-            self.streaming = True
-
-        self._update_controls()
-
-    def _stopped(self):
-        self.streaming = False
-        self._update_controls()
-
-    def _failure(self, text):
-        self.streaming = False
-        self._update_controls()
-
-        self.statusBar().showMessage(text)
-
-        QMessageBox.warning(
-            self,
-            "Instrument error",
-            text,
-        )
-
-    def disconnect_device(self):
-        if self.thread:
-            self.thread.request("disconnect")
-            self.connection_state.setText(
-                "Disconnecting…"
-            )
-
-    def go_home(self):
-        if self.thread:
-            self.pending_home = True
-            self.disconnect_device()
-        else:
-            self.stack.setCurrentWidget(
-                self.home
-            )
-
-    def send(self, op, **data):
-        if (
-            self.thread
-            and self.connected
-            and not self.streaming
-        ):
-            self.thread.request(
-                op,
-                **data,
-            )
-
-    def _log_path(self):
-        if not self.log_enabled.isChecked():
-            return None
-
-        path = self.path.text().strip()
-
-        if not path:
-            raise ValueError(
-                "Select a CSV file, or uncheck logging"
-            )
-
-        return path
-
-    def read_single(self):
-        try:
-            self._clear_graph()
-
-            self.send(
-                "read",
-                mode=self.read_mode.currentText(),
-                prepare=self.prepare.isChecked(),
-                path=self._log_path(),
-            )
-
-            self.tabs.setCurrentWidget(
-                self.plot_page
-            )
-
-        except Exception as exc:
-            QMessageBox.warning(
-                self,
-                "Recording",
-                str(exc),
-            )
-
-    def start_acquisition(self):
-        try:
-            path = self._log_path()
-            self._clear_graph()
-
-            if (
-                self.thread
-                and self.connected
-                and not self.streaming
-            ):
-                self.thread.request(
-                    "start",
-                    mode=self.read_mode.currentText(),
-                    prepare=self.prepare.isChecked(),
-                    interval=self.interval.value(),
-                    count=self.count.value(),
-                    path=path,
-                )
-
-                self.streaming = True
-                self._update_controls()
-
-                self.tabs.setCurrentWidget(
-                    self.plot_page
-                )
-
-        except Exception as exc:
-            QMessageBox.warning(
-                self,
-                "Recording",
-                str(exc),
-            )
-
-    def stop_acquisition(self):
-        if self.thread:
-            self.thread.request("stop")
-
-            self.statusBar().showMessage(
-                "Stopping after current "
-                "hardware read..."
-            )
-
-    def _snapshot(self, snapshots):
-        for row, (
-            name,
-            _,
-            kind,
-            choices,
-        ) in enumerate(SETTINGS):
-
-            chk = self.setting_checks[row]
-
-            for col in (2, 3):
-                if col - 2 < len(snapshots):
-                    value = snapshots[
-                        col - 2
-                    ].get(name, "—")
-                else:
-                    value = "—"
-
-                self.setting_table.item(
-                    row,
-                    col,
-                ).setText(str(value))
-
-            if (
-                not chk.isChecked()
-                and snapshots
-            ):
-                current = snapshots[0].get(
-                    name,
-                    "",
-                )
-
-                widget = self.setting_edits[row]
-
-                if kind == "choice":
-                    val = str(
-                        current
-                    ).strip().upper()
-
-                    if val == "1":
-                        val = "ON"
-                    elif val == "0":
-                        val = "OFF"
-
-                    if val in choices:
-                        widget.setCurrentText(val)
-
-                elif not str(current).startswith(
-                    "Unavailable"
-                ):
-                    widget.setText(str(current))
-
-        self.statusBar().showMessage(
-            "Instrument configuration retrieved"
-        )
-
-    def apply_settings(self):
-        changes = []
-
-        for row, (
-            name,
-            _,
-            _,
-            _,
-        ) in enumerate(SETTINGS):
-
-            if self.setting_checks[row].isChecked():
-                widget = self.setting_edits[row]
-
-                if isinstance(widget, QComboBox):
-                    value = widget.currentText()
-                else:
-                    value = widget.text()
-
-                changes.append(
-                    (name, value)
-                )
-
-        if not changes:
-            QMessageBox.information(
-                self,
-                "Configuration",
-                "Check one or more settings to apply.",
-            )
-            return
-
-        sensitive = (
-            "Zero check",
-            "Zero correct",
-            "Current range (A)",
-        )
-
-        if any(
-            name in sensitive
-            for name, _ in changes
-        ):
-            result = QMessageBox.question(
-                self,
-                "Confirm measurement configuration",
-                "These settings may affect the "
-                "measurement baseline or enable "
-                "zero check. Apply?",
-            )
-
-            if (
-                result
-                != QMessageBox.StandardButton.Yes
-            ):
-                return
-
-        self.send(
-            "apply",
-            changes=changes,
-            target=self.target.currentText(),
-        )
-
-        for chk in self.setting_checks:
-            chk.setChecked(False)
-
-    def run_scpi(self, query, text=None):
-        command = (
-            text
-            if text is not None
-            else self.scpi_text.text()
-        ).strip()
-
-        if not command:
-            return
-
-        if (
-            not query
-            and command.upper().startswith(
-                (
-                    "*RST",
-                    ":SYST:ZCOR:ACQ",
-                )
-            )
-        ):
-            answer = QMessageBox.question(
-                self,
-                "Confirm SCPI",
-                f"Send command '{command}'?",
-            )
-
-            if (
-                answer
-                != QMessageBox.StandardButton.Yes
-            ):
-                return
-
-        if (
-            query
-            and not command.endswith("?")
-        ):
-            command += "?"
-
-        self.scpi_log.append(
-            f"> {command}"
-        )
-
-        self.send(
-            "scpi",
-            target=self.scpi_target.currentText(),
-            command=command,
-            query=query,
-        )
-
-    def _response(self, text):
-        self.scpi_log.append(text)
-
-        self.statusBar().showMessage(
-            text[:200]
-        )
-
-    def browse_csv(self):
-        file, _ = QFileDialog.getSaveFileName(
-            self,
-            "Choose CSV log",
-            self.path.text(),
-            "CSV files (*.csv)",
-        )
-
-        if file:
-            self.path.setText(file)
-
-    def _clear_graph(self):
-        self.x.clear()
-
-        for y in self.y:
-            y.clear()
-
-        for curve in self.curves:
-            curve.setData([], [])
-
-        self.last = None
-
-        self.sample_counter.setText(
-            "Samples: 0"
-        )
-
-        self.last_timestamp.setText(
-            "Last reading: —"
-        )
-
-    def _resize_history(self, value):
-        self.x = deque(
-            self.x,
-            maxlen=value,
-        )
-
-        self.y = [
-            deque(a, maxlen=value)
-            for a in self.y
-        ]
-
-        self._draw()
-
-    def _reading(self, sample):
-        self.last = sample
-
-        x = sample["elapsed"]
-        self.x.append(x)
-
-        for i, value in enumerate(
-            sample["values"]
-        ):
-            self.y[i].append(value)
-
-        self.sample_counter.setText(
-            f"Samples: {sample['sample']}"
-        )
-
-        self.last_timestamp.setText(
-            "Last reading: "
-            + sample["times"][0]
-        )
-
-        self._draw()
-
-    def _draw(self, *_):
-        if self.last is None:
-            return
-
-        if self.mode == "daq":
-            unit = "°C"
-            factor = 1.0
-        else:
-            unit = self.unit.currentText()
-
-            factor = {
-                "pA": 1e12,
-                "nA": 1e9,
-                "A": 1,
-            }[unit]
-
-        for i, chart in enumerate(
-            self.charts
-        ):
-            chart.setLabel(
-                "left",
-                (
-                    "Temperature"
-                    if self.mode == "daq"
-                    else "Current"
-                ),
-                units=unit,
-            )
-
-            self.curves[i].setData(
-                list(self.x),
-                [
-                    v * factor
-                    for v in self.y[i]
-                ],
-            )
-
-        values = self.last["values"]
-
-        for i, value in enumerate(values):
-            shown = value * factor
-
-            prefix = (
-                "TC"
-                if self.mode == "daq"
-                else "K"
-            )
-
-            self.readouts[i].setText(
-                f"{prefix}{i+1}: "
-                f"{shown:,.5g} {unit}"
-            )
-
-        if len(values) > 1:
-            delta = (
-                values[0] - values[1]
-            ) * factor
-
-            self.delta.setText(
-                f"Δ (1 − 2): {delta:+,.5g} {unit}"
-            )
-        else:
-            self.delta.setText("")
-
-    def _update_controls(self):
-        online = (
-            self.connected
-            and self.thread is not None
-        )
-
-        idle = online and not self.streaming
-
-        self.connect_btn.setEnabled(
-            self.thread is None
-        )
-        self.disconnect_btn.setEnabled(
-            self.thread is not None
-        )
-
-        self.start_btn.setEnabled(idle)
-        self.read_btn.setEnabled(idle)
-        self.stop_btn.setEnabled(
-            self.streaming
-        )
-
-        self.refresh_settings.setEnabled(idle)
-        self.apply_btn.setEnabled(idle)
-        self.scpi_text.setEnabled(idle)
-
-        self.scpi_target.setEnabled(
-            idle and self.mode == "dual"
-        )
-
-        connection_controls = (
-            "meter_count",
-            "port1",
-            "port2",
-            "device",
-            "baud",
-            "timeout",
-            "backend",
-            "parity",
-            "flow",
-            "stop_bits",
-            "read_term",
-            "write_term",
-        )
-
-        for name in connection_controls:
-            getattr(
-                self,
-                name,
-            ).setEnabled(
-                self.thread is None
-            )
-
-        self.detect.setEnabled(
-            self.thread is None
-        )
-
-        daq_controls = [
+        daq_controls = (
+            self.d_enabled,
+            self.d_device,
             self.ai1,
             self.ai2,
             self.samples,
             self.vmin,
             self.vmax,
-            *self.cal.values(),
-        ]
+            *self.calibration.values(),
+        )
 
-        for w in daq_controls:
-            w.setEnabled(
-                self.thread is None
+        for widget in daq_controls:
+            widget.setEnabled(
+                "daq" not in self.workers
+                and not busy
+            )
+
+        self.k_connect.setEnabled(
+            count > 0
+            and "keithley" not in self.workers
+        )
+
+        self.d_connect.setEnabled(
+            self.d_enabled.isChecked()
+            and "daq" not in self.workers
+        )
+
+        self.k_disconnect.setEnabled(
+            "keithley" in self.workers
+        )
+
+        self.d_disconnect.setEnabled(
+            "daq" in self.workers
+        )
+
+        self.connect_all.setEnabled(
+            not busy and bool(self._selected())
+        )
+
+        # Leave Apply clickable when idle so it can explain
+        # why an instrument is not available.
+        self.apply_button.setEnabled(not busy)
+
+        targets = (
+            ("Meter 1", "Meter 2", "Both")
+            if count == 2
+            else ("Meter 1",)
+        )
+
+        for chooser in (self.target, self.scpi_target):
+            previous = chooser.currentText()
+
+            current = tuple(
+                chooser.itemText(i)
+                for i in range(chooser.count())
+            )
+
+            if current != targets:
+                chooser.clear()
+                chooser.addItems(targets)
+
+                if previous in targets:
+                    chooser.setCurrentText(previous)
+
+        self.once_btn.setEnabled(not busy)
+        self.start_btn.setEnabled(not busy)
+        self.stop_btn.setEnabled(busy)
+
+        self.plots[("keithley", 0)].setVisible(
+            count > 0 or k_connected
+        )
+
+        self.plots[("keithley", 1)].setVisible(
+            count == 2
+            or (
+                k_connected
+                and self.workers["keithley"].mode == "dual"
+            )
+        )
+
+        for i in (0, 1):
+            self.plots[("daq", i)].setVisible(
+                self.d_enabled.isChecked()
+                or d_connected
+            )
+
+        if not k_connected:
+            self.settings_note.setText(
+                "Not connected: connect Keithley under "
+                "Setup & logging to read or apply settings."
             )
 
     def closeEvent(self, event):
-        if (
-            self.thread
-            and self.thread.isRunning()
-        ):
-            self.closing = True
-            self.disconnect_device()
+        if self.workers:
             event.ignore()
+
+            if not self._close_pending:
+                self._close_pending = True
+                self._stop_all()
+
+                for worker in self.workers.values():
+                    worker.send("disconnect")
+
+            # Let hardware reads finish before closing Qt.
+            from PySide6.QtCore import QTimer
+
+            QTimer.singleShot(250, self.close)
+
         else:
             event.accept()
 
 
 def main():
     app = QApplication(sys.argv)
-
-    app.setApplicationName(
-        "InstrumentScripts Lab Console"
-    )
     app.setStyle("Fusion")
 
-    window = MainWindow()
+    window = LabConsole()
     window.show()
 
     return app.exec()
